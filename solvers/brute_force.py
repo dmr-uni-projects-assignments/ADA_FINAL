@@ -1,176 +1,140 @@
-"""Thermal state transition physics and schedule invariant verification."""  # Module docstring: high-level summary of what this file does.
+"""Exact exhaustive backtracking solver with branch pruning (N <= 10)."""  # Module docstring: explains that this solver finds exact optimal schedules using backtracking + pruning, capped at N <= 10.
 
-from __future__ import annotations  # Allows modern type hint syntax (like `X | Y` or forward references) across Python versions.
+from __future__ import annotations  # Enables modern type annotations and forward references.
 
-import math  # Imports Python's built-in math module (used here for `math.floor`).
-from typing import Dict, List, Optional, Sequence, Tuple  # Imports type annotations for readability and static checking.
+from typing import List, Optional  # Imports `List` and `Optional` type hints.
 
-from models import Job, SolveResponse, TimelineStep  # Imports data structures (`Job`, `SolveResponse`, `TimelineStep`) defined in `models.py`.
+from models import Job, SolveResponse  # Imports `Job` and `SolveResponse` data models from `models.py`.
+from physics import (  # Imports thermal constants, constraint exception, and temperature transition helper.
+    DEFAULT_ALPHA,  # Default cooling rate (`0.15`).
+    H_AMBIENT,  # Ambient minimum temperature floor (`40`).
+    H_INIT,  # Starting temperature at `t = 0` (`40`).
+    H_MAX,  # Maximum temperature ceiling (`100`).
+    SolverConstraintError,  # Exception raised when input size `N` exceeds `MAX_BRUTE_FORCE_N`.
+    next_temp,  # Function computing next temperature after cooling and adding `delta_h`.
+)  # Closes import from `physics`.
+from solvers._profile import profile_and_build  # Imports helper that times execution, measures memory, and builds a validated `SolveResponse`.
 
-H_AMBIENT: int = 40  # Room/ambient temperature floor (40 degrees); temperature won't cool below this.
-H_INIT: int = 40  # Starting temperature at time 0 when the schedule begins.
-H_MAX: int = 100  # Maximum allowed temperature ceiling (100 degrees); exceeding this is a thermal violation.
-DEFAULT_ALPHA: float = 0.15  # Default cooling rate (15% of current temperature is lost per step before adding job heat).
-
-
-class SolverConstraintError(ValueError):  # Custom error class inheriting from `ValueError` for invalid solver inputs/limits.
-    """Raised when a solver is invoked outside its supported domain (e.g., Brute-Force N > 10)."""  # Explains when this error is raised.
-
-
-class ScheduleInvariantError(AssertionError):  # Custom error class inheriting from `AssertionError` for broken schedule rules ("invariants").
-    """Raised when a generated schedule violates a mandatory mathematical invariant."""  # Explains when this error is raised.
+MAX_BRUTE_FORCE_N = 10  # Maximum job count (`N <= 10`) supported by this exact backtracking solver.
 
 
-def next_temp(  # Defines the function that computes the temperature after one time step.
-    h_prev: int,  # Temperature right before this step (`h_{m-1}`).
-    delta_h: int,  # Heat added by the action in this step (0 if idling, positive if running a job).
-    alpha: float = DEFAULT_ALPHA,  # Cooling factor (defaults to 0.15).
-    h_ambient: int = H_AMBIENT,  # Ambient floor temperature (defaults to 40).
-) -> int:  # Function returns an integer representing the new temperature.
-    """Compute Newton's cooling thermal transition:
+def _brute_force_actions(  # Core internal solver using recursive backtracking with branch-and-bound pruning.
+    jobs: List[Job],  # List of candidate jobs to schedule.
+    T: int,  # Total time budget (`0` to `T`).
+    alpha: float,  # Cooling rate factor.
+    h_init: int,  # Initial temperature at `t = 0`.
+    h_ambient: int,  # Ambient floor temperature.
+    h_max: int,  # Maximum temperature ceiling.
+) -> List[Optional[Job]]:  # Returns the highest-scoring valid list of `Job` and `None` (`IDLE`) actions.
+    n = len(jobs)  # Total number of input jobs (`N`).
+    ordered_jobs = sorted(  # Sorts jobs so high-density (high value-per-duration) jobs are explored first.
+        jobs,  # Input list of jobs.
+        key=lambda j: (-(j.value / j.duration), -j.value, j.duration, j.id),  # Highest `value / duration` first, then highest `value`, shortest `duration`, smallest `id`.
+    )  # Closes `sorted(...)`.
+    durations = [j.duration for j in ordered_jobs]  # Array of job durations aligned with `ordered_jobs`.
+    values = [j.value for j in ordered_jobs]  # Array of job values aligned with `ordered_jobs`.
+    deltas = [j.delta_h for j in ordered_jobs]  # Array of job heat deltas aligned with `ordered_jobs`.
+    densities = [j.value / j.duration for j in ordered_jobs]  # Array of value-per-time-unit ratios aligned with `ordered_jobs`.
 
-    h_m = max(H_ambient, floor(h_{m-1} * (1 - alpha)) + delta_h)
-    """  # Docstring showing the exact math formula used for temperature updates.
-    cooled = math.floor(round(h_prev * (1.0 - alpha), 9))  # Multiplies by `(1 - alpha)` to cool, rounds to 9 decimals to avoid float noise like `50.99999999999999`, then floors to an integer.
-    return max(h_ambient, cooled + delta_h)  # Adds `delta_h` heat, then clamps at `h_ambient` so temperature never drops below room/ambient temp.
+    trans: List[List[int]] = [[-1] * n for _ in range(h_max + 1)]  # Precomputed transition table `trans[h][i]`: next temp from `h` after job `i`, or `-1` if `> h_max`.
+    cool_table: List[int] = [h_ambient] * (h_max + 1)  # Precomputed idle-cooling table `cool_table[h]`: next temp after 1 `IDLE` tick from `h`.
+    for h in range(h_ambient, h_max + 1):  # Iterates over every possible temperature `h` from `h_ambient` to `h_max`.
+        cool_table[h] = next_temp(h, 0, alpha=alpha, h_ambient=h_ambient)  # Caches temperature after 1 idle step (`delta_h = 0`).
+        for i in range(n):  # Loops over each job `i` in `ordered_jobs`.
+            nh = next_temp(h, deltas[i], alpha=alpha, h_ambient=h_ambient)  # Computes temperature after running job `i` from `h`.
+            if nh <= h_max:  # Checks if the resulting temperature stays at or below `h_max`.
+                trans[h][i] = nh  # Stores valid next temperature; invalid/overheating moves stay `-1`.
+
+    best_score = 0  # Best total score found across all explored valid schedules so far.
+    best_indices: List[Optional[int]] = []  # Action index sequence (`int` index into `ordered_jobs`, or `None` for `IDLE`) achieving `best_score`.
+    current_path: List[Optional[int]] = []  # Current path of actions along the active recursion branch.
+
+    def upper_bound(used_mask: int, rem_time: int) -> int:  # Fractional knapsack upper bound on extra score achievable in `rem_time` from unused jobs.
+        cap = rem_time  # Remaining time capacity for the optimistic bound.
+        bound = 0  # Accumulated optimistic value.
+        for i in range(n):  # Iterates through `ordered_jobs`, which are already sorted by highest density first.
+            if not (used_mask & (1 << i)):  # Only considers jobs not yet used (`bit i == 0`).
+                d = durations[i]  # Duration of job `i`.
+                if d <= cap:  # If the entire job fits within remaining optimistic capacity `cap`...
+                    cap -= d  # ...subtract its duration...
+                    bound += values[i]  # ...and add its full value.
+                    if cap == 0:  # If time capacity is completely filled...
+                        return bound  # ...return upper bound early.
+                else:  # Fractional relaxation: take a fraction of job `i` equal to `cap / d`.
+                    bound += int(cap * densities[i]) + 1  # Add fractional value plus `+ 1` safety margin so this upper bound never underestimates.
+                    return bound  # Stop after fractional fill since capacity `cap` is now exhausted.
+        return bound  # Return total bound if all remaining jobs fit within `cap`.
+
+    def dfs(t: int, h: int, used_mask: int, score: int) -> None:  # Recursive depth-first backtracking function exploring valid schedules from `(t, h, used_mask, score)`.
+        nonlocal best_score, best_indices  # Allows updating `best_score` and `best_indices` in the enclosing function.
+
+        if score > best_score:  # If current valid partial/complete schedule beats `best_score`...
+            best_score = score  # ...record the new highest score...
+            best_indices = list(current_path)  # ...and save a copy of `current_path`.
+
+        rem_time = T - t  # Remaining time units available before reaching horizon `T`.
+        if rem_time <= 0:  # Base case / time limit reached: no further actions can fit.
+            return  # Backtrack up the recursion tree.
+
+        min_d = rem_time + 1  # Shortest duration among unused jobs; initialized above `rem_time`.
+        for i in range(n):  # Scans all jobs to find shortest unused job duration.
+            if not (used_mask & (1 << i)) and durations[i] < min_d:  # For unused jobs, updates minimum duration.
+                min_d = durations[i]  # Sets new shortest remaining duration.
+
+        if min_d > rem_time:  # Feasibility pruning: if not even the shortest remaining job can finish before `T`...
+            return  # ...stop exploring this branch (idling wouldn't help either).
+
+        if score + upper_bound(used_mask, rem_time) <= best_score:  # Branch-and-bound pruning: even an optimistic upper bound cannot beat `best_score`.
+            return  # Prune this entire subtree immediately.
+
+        t_row = trans[h]  # Precomputed valid next temperatures from current temperature `h`.
+        for i in range(n):  # Branch 1..n: try scheduling each unused job `i` next.
+            if not (used_mask & (1 << i)):  # Checks job `i` hasn't been scheduled yet in this branch.
+                d = durations[i]  # Duration of job `i`.
+                if d <= rem_time:  # Checks job `i` finishes within remaining time `rem_time`.
+                    nh = t_row[i]  # Looks up next temperature after job `i`.
+                    if nh != -1:  # Checks thermal safety (`nh <= h_max`).
+                        current_path.append(i)  # Choose: append job index `i` to `current_path`.
+                        dfs(t + d, nh, used_mask | (1 << i), score + values[i])  # Explore: recurse with updated time, heat, bitmask, and score.
+                        current_path.pop()  # Unchoose (backtrack): remove `i` to restore state before trying the next option.
+
+        if h > h_ambient and (1 + min_d) <= rem_time:  # Idle branch: only try 1 `IDLE` tick if above `h_ambient` and enough time remains afterward for at least one job (`1 + min_d <= rem_time`).
+            current_path.append(None)  # Choose: append `None` (`IDLE`) to `current_path`.
+            dfs(t + 1, cool_table[h], used_mask, score)  # Explore: advance time by 1, cool temperature via `cool_table[h]`, keep mask and score unchanged.
+            current_path.pop()  # Unchoose (backtrack): remove `None`.
+
+    dfs(0, h_init, 0, 0)  # Starts exhaustive search at `t = 0`, temperature `h_init`, empty mask `0`, score `0`.
+    return [None if idx is None else ordered_jobs[idx] for idx in best_indices]  # Translates winning indices back into `Job` objects or `None` for idle steps.
 
 
-def build_timeline(  # Defines a helper that turns a list of actions (`Job` or `None` for idle) into a step-by-step timeline.
-    actions: Sequence[Optional[Job]],  # Ordered sequence of chosen jobs or `None` (meaning an `IDLE` step).
-    T: int,  # Total time budget / deadline window (`0` up to `T`).
-    alpha: float = DEFAULT_ALPHA,  # Cooling rate used during simulation.
-    h_init: int = H_INIT,  # Initial temperature at start of timeline.
-    h_ambient: int = H_AMBIENT,  # Ambient minimum temperature.
-    h_max: int = H_MAX,  # Maximum allowed temperature.
-) -> Tuple[int, List[TimelineStep]]:  # Returns a tuple: `(total_score, list_of_timeline_steps)`.
-    """Convert an ordered sequence of Job / None (IDLE) actions into a verified timeline."""  # Summary of `build_timeline`.
-    t = 0  # Tracks current elapsed time (`t` starts at 0).
-    h = h_init  # Tracks current temperature (`h` starts at `h_init`).
-    total_score = 0  # Accumulates total value/score earned by completed jobs.
-    seen_ids = set()  # Keeps track of job IDs already scheduled so no job runs twice.
-    timeline: List[TimelineStep] = []  # List that will store each `TimelineStep` object in order.
-
-    for idx, item in enumerate(actions, start=1):  # Loops over each action with a 1-based step number `idx`.
-        if item is None:  # Checks if this step is an idle action (`None`).
-            duration = 1  # An `IDLE` step takes 1 unit of time.
-            value = 0  # Idling earns 0 score/value.
-            delta_h = 0  # Idling adds 0 heat (`delta_h = 0`).
-            action_label = "IDLE"  # Label recorded in the timeline for an idle step.
-        else:  # Otherwise, `item` is a `Job` object.
-            if item.id in seen_ids:  # Checks if this job ID was already used earlier.
-                raise ScheduleInvariantError(f"Duplicate job in schedule: JOB_{item.id}")  # Fails fast if a job is scheduled more than once.
-            seen_ids.add(item.id)  # Records this job ID as scheduled.
-            duration = item.duration  # How many time units this job takes to run.
-            value = item.value  # Score/reward earned if this job is scheduled.
-            delta_h = item.delta_h  # Heat generated by this job.
-            action_label = f"JOB_{item.id}"  # Formats the job label as e.g. `"JOB_1"`.
-
-        if t + duration > T:  # Checks if finishing this action would go past the total allowed time `T`.
-            raise ScheduleInvariantError(  # Raises an error if the time budget invariant is broken.
-                f"Time invariant violated at step {idx}: {t} + {duration} > {T}"  # Detailed message showing exact times and `T`.
-            )
-
-        h_after = next_temp(h, delta_h, alpha=alpha, h_ambient=h_ambient)  # Computes temperature after applying cooling and this step's heat.
-        if h_after > h_max:  # Checks if the resulting temperature exceeds the safety limit `h_max`.
-            raise ScheduleInvariantError(  # Raises an error if the system overheats past `h_max`.
-                f"Thermal invariant violated at step {idx} ({action_label}): {h_after} > {h_max}"  # Detailed overheating message.
-            )
-
-        timeline.append(  # Appends a new `TimelineStep` record to `timeline`.
-            TimelineStep(  # Instantiates `TimelineStep`.
-                step=idx,  # 1-based step index.
-                start_t=t,  # Start time of this step.
-                end_t=t + duration,  # End time of this step.
-                action=action_label,  # `"IDLE"` or `"JOB_<id>"`.
-                value=value,  # Value gained in this step.
-                heat_before=h,  # Temperature entering this step.
-                heat_after=h_after,  # Temperature leaving this step.
-            )  # Closes `TimelineStep(...)`.
-        )  # Closes `timeline.append(...)`.
-        t += duration  # Advances current clock time `t` by the action's duration.
-        h = h_after  # Updates current temperature `h` to the new temperature `h_after`.
-        total_score += value  # Adds this step's value to `total_score`.
-
-    return total_score, timeline  # Returns the total accumulated score and the completed list of timeline steps.
-
-
-def validate_schedule(  # Defines a strict verifier for an already-built `SolveResponse` (e.g., from a solver or API).
-    response: SolveResponse,  # The schedule response object containing `timeline` and `total_score`.
-    jobs: Sequence[Job],  # Sequence of all valid `Job` definitions allowed in this problem instance.
-    T: int,  # Total allowed time horizon `T`.
-    alpha: float = DEFAULT_ALPHA,  # Cooling parameter used to re-check thermal math.
-    h_init: int = H_INIT,  # Expected initial temperature at the start of the timeline.
-    h_ambient: int = H_AMBIENT,  # Expected ambient floor temperature.
-    h_max: int = H_MAX,  # Maximum allowed temperature ceiling.
-) -> None:  # Returns `None` if valid; raises `ScheduleInvariantError` if any rule is violated.
-    """Strictly verify all state invariants and JSON contract fields on a SolveResponse."""  # Docstring explaining validation scope.
-    job_map: Dict[int, Job] = {j.id: j for j in jobs}  # Builds a lookup dictionary mapping `job.id -> Job` in O(1) average time.
-    seen_job_ids = set()  # Tracks which job IDs appear in `response.timeline` to prevent duplicates.
-    expected_t = 0  # Tracks the exact start time expected for the next timeline step.
-    expected_h = h_init  # Tracks the exact temperature expected before the next timeline step.
-    computed_score = 0  # Independently sums step values to check against `response.total_score`.
-
-    for idx, step in enumerate(response.timeline, start=1):  # Iterates through each step in `response.timeline` with index `idx` starting at 1.
-        if step.step != idx:  # Checks that step numbering is sequential (`1, 2, 3, ...`).
-            raise ScheduleInvariantError(f"Expected step={idx}, got step={step.step}")  # Raises if step index is wrong.
-        if step.start_t != expected_t:  # Checks that there are no gaps or overlaps in start times.
-            raise ScheduleInvariantError(  # Raises if `start_t` doesn't match where the previous step ended.
-                f"Non-contiguous start_t at step {idx}: expected {expected_t}, got {step.start_t}"  # Diagnostic error message.
-            )
-        if step.heat_before != expected_h:  # Checks that the reported starting heat matches the simulated state.
-            raise ScheduleInvariantError(  # Raises if `heat_before` is inconsistent.
-                f"Thermal continuity mismatch at step {idx}: expected heat_before={expected_h}, got {step.heat_before}"  # Diagnostic error message.
-            )
-
-        if step.action == "IDLE":  # Handles an idle step in the response.
-            duration = 1  # Idle takes 1 time unit.
-            value = 0  # Idle gives 0 value.
-            delta_h = 0  # Idle adds 0 heat.
-        elif step.action.startswith("JOB_"):  # Handles a job action formatted like `"JOB_3"`.
-            try:  # Tries parsing the numeric ID after `"JOB_"`.
-                job_id = int(step.action.split("_", 1)[1])  # Splits once on `"_"` and converts the second part to `int`.
-            except ValueError as exc:  # Catches non-integer suffixes like `"JOB_abc"`.
-                raise ScheduleInvariantError(f"Malformed action label: {step.action}") from exc  # Wraps parse error as a schedule invariant error.
-            if job_id not in job_map:  # Checks whether this job ID actually exists in the input `jobs` list.
-                raise ScheduleInvariantError(f"Unknown job ID referenced: {step.action}")  # Raises if an unknown/fake job ID is used.
-            if job_id in seen_job_ids:  # Checks if this job already ran earlier in the timeline.
-                raise ScheduleInvariantError(f"No-Duplicate invariant violated: {step.action}")  # Raises if a job is scheduled twice.
-            seen_job_ids.add(job_id)  # Marks this `job_id` as used.
-            job = job_map[job_id]  # Looks up the `Job` object by ID.
-            duration = job.duration  # Expected duration from the job definition.
-            value = job.value  # Expected value from the job definition.
-            delta_h = job.delta_h  # Expected heat increase from the job definition.
-        else:  # Any action string that is neither `"IDLE"` nor `"JOB_<id>"`.
-            raise ScheduleInvariantError(f"Invalid action label: {step.action}")  # Raises an error for unrecognized action strings.
-
-        if step.end_t != step.start_t + duration:  # Verifies that `end_t` equals `start_t + duration`.
-            raise ScheduleInvariantError(  # Raises if duration math in the step is wrong.
-                f"Duration mismatch at step {idx}: expected end_t={step.start_t + duration}, got {step.end_t}"  # Diagnostic message.
-            )
-        if step.end_t > T:  # Verifies that the step does not finish after the time limit `T`.
-            raise ScheduleInvariantError(  # Raises if the schedule exceeds the time budget `T`.
-                f"Time invariant violated at step {idx}: end_t={step.end_t} > T={T}"  # Diagnostic message.
-            )
-        if step.value != value:  # Verifies that the step's reported value matches the true job/idle value.
-            raise ScheduleInvariantError(  # Raises if someone tampered with or miscalculated `step.value`.
-                f"Value mismatch at step {idx}: expected {value}, got {step.value}"  # Diagnostic message.
-            )
-
-        expected_after = next_temp(expected_h, delta_h, alpha=alpha, h_ambient=h_ambient)  # Recomputes what the temperature must be after this step.
-        if step.heat_after != expected_after:  # Verifies that the step's `heat_after` matches the physics formula.
-            raise ScheduleInvariantError(  # Raises if `heat_after` does not match `next_temp`.
-                f"Thermal transition mismatch at step {idx}: expected {expected_after}, got {step.heat_after}"  # Diagnostic message.
-            )
-        if step.heat_after > h_max:  # Verifies that the new temperature stays within the thermal ceiling `h_max`.
-            raise ScheduleInvariantError(  # Raises if the system overheats.
-                f"Thermal ceiling exceeded at step {idx}: {step.heat_after} > {h_max}"  # Diagnostic message.
-            )
-
-        expected_t = step.end_t  # Advances expected time for the next step.
-        expected_h = step.heat_after  # Advances expected temperature for the next step.
-        computed_score += step.value  # Adds this step's value to the running total score.
-
-    if response.total_score != computed_score:  # After the loop, checks that `response.total_score` equals the sum of all steps.
-        raise ScheduleInvariantError(  # Raises if the reported `total_score` doesn't match the timeline.
-            f"Total score mismatch: response={response.total_score}, timeline_sum={computed_score}"  # Diagnostic message.
+def solve_brute_force(  # Public entry point for the `Brute_Force` solver.
+    jobs: List[Job],  # Candidate jobs list.
+    T: int,  # Total time budget `T`.
+    alpha: float = DEFAULT_ALPHA,  # Cooling rate factor.
+    h_init: int = H_INIT,  # Initial temperature.
+    h_ambient: int = H_AMBIENT,  # Ambient floor temperature.
+    h_max: int = H_MAX,  # Maximum temperature ceiling.
+) -> SolveResponse:  # Returns standardized `SolveResponse`.
+    """Find the provably optimal schedule via branch-and-bound backtracking (N <= 10)."""  # Docstring noting optimality and input size limit.
+    n = len(jobs)  # Number of jobs (`N`).
+    if n > MAX_BRUTE_FORCE_N:  # Enforces the `N <= 10` constraint.
+        raise SolverConstraintError(  # Raises `SolverConstraintError` if `N > 10`.
+            f"Brute_Force solver supports at most N={MAX_BRUTE_FORCE_N} jobs (received N={n})."  # Informative error message.
         )  # Closes `raise`.
+
+    return profile_and_build(  # Runs `_brute_force_actions` under timing/memory profiling and builds a validated `SolveResponse`.
+        algorithm_name="Brute_Force",  # Sets algorithm name to `"Brute_Force"`.
+        solve_fn=lambda: _brute_force_actions(  # Zero-arg callable invoking `_brute_force_actions`.
+            jobs=jobs,  # Passes `jobs`.
+            T=T,  # Passes `T`.
+            alpha=alpha,  # Passes `alpha`.
+            h_init=h_init,  # Passes `h_init`.
+            h_ambient=h_ambient,  # Passes `h_ambient`.
+            h_max=h_max,  # Passes `h_max`.
+        ),  # Closes lambda.
+        T=T,  # Passes `T` for timeline/validation.
+        alpha=alpha,  # Passes `alpha` for thermal verification.
+        h_init=h_init,  # Passes `h_init` for thermal verification.
+        h_ambient=h_ambient,  # Passes `h_ambient` for thermal verification.
+        h_max=h_max,  # Passes `h_max` for thermal verification.
+    )  # Closes `profile_and_build(...)`.
