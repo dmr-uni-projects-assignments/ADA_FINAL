@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WindJob — Thermal-Aware Job Scheduler</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}" />
+</head>
+<body class="grid-bg">
+  <!-- Top Header -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-badge">WJ</div>
+        <div>
+          <h1 class="brand-title">
+            WindJob
+            <span class="brand-tag">Thermal-Aware Scheduler</span>
+          </h1>
+          <p class="brand-formula mono">
+            h<sub>m</sub> = max(40, &lfloor;h<sub>m-1</sub>(1&minus;&alpha;)&rfloor; + &Delta;h) &le; 100&deg;C
+          </p>
+        </div>
+      </div>
+
+      <!-- Preset Selector Pills -->
+      <div id="preset-bar" class="preset-bar"></div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Preset Description + Global Parameters -->
+    <section class="card scenario-bar">
+      <div class="scenario-info">
+        <div class="scenario-title-row">
+          <span id="active-preset-title" class="scenario-title">Thermal Trap</span>
+          <span id="job-count-badge" class="badge-n mono">N = 12</span>
+        </div>
+        <p id="active-preset-desc" class="scenario-desc"></p>
+      </div>
+
+      <div class="scenario-controls">
+        <label class="param-box">
+          <span class="mono">Horizon T</span>
+          <input id="param-T" type="number" min="1" max="500" value="25" class="mono" />
+        </label>
+        <label class="param-box">
+          <span class="mono">Cooling &alpha;</span>
+          <input id="param-alpha" type="number" min="0.01" max="0.99" step="0.01" value="0.15" class="mono" />
+        </label>
+        <button id="btn-run-active" type="button" class="btn btn-sky">Re-Solve</button>
+      </div>
+    </section>
+
+    <!-- Solver Brain Toggle & Compare All -->
+    <section class="solver-bar">
+      <div id="solver-toggles" class="solver-toggles"></div>
+
+      <div class="solver-actions">
+        <span id="status-indicator" class="status-text mono"></span>
+        <button id="btn-compare-all" type="button" class="btn btn-compare">
+          Compare All Eligible Solvers
+        </button>
+      </div>
+    </section>
+
+    <!-- KPI Summary Strip -->
+    <section class="kpi-grid">
+      <div class="card kpi-card">
+        <div class="kpi-label">Active Brain</div>
+        <div id="kpi-algo" class="kpi-val text-sky mono">—</div>
+        <div id="kpi-complexity" class="kpi-sub mono"></div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Total Score</div>
+        <div id="kpi-score" class="kpi-val kpi-score text-emerald mono">—</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Execution Time</div>
+        <div id="kpi-time" class="kpi-val mono">—</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Peak Memory</div>
+        <div id="kpi-mem" class="kpi-val mono">—</div>
+      </div>
+      <div class="card kpi-card kpi-span-full">
+        <div class="kpi-label">Peak Temp / Ceiling</div>
+        <div id="kpi-temp" class="kpi-val text-rose mono">—</div>
+      </div>
+    </section>
+
+    <!-- Synchronized Gantt Timeline & CPU Heat Curve -->
+    <section class="card chart-section">
+      <div class="chart-header">
+        <div>
+          <h2 class="section-title">Synchronized Execution Gantt &amp; CPU Thermal Trajectory</h2>
+          <p class="section-sub">Hover anywhere across the timeline to inspect synchronized job execution and Newton cooling state.</p>
+        </div>
+        <div class="legend-row mono">
+          <span class="legend-item">
+            <span class="swatch" style="background:#ef4444"></span>
+            Heavy (&Delta;h &ge; 15)
+          </span>
+          <span class="legend-item">
+            <span class="swatch" style="background:#64748b"></span>
+            Light / Cooling (&Delta;h &lt; 15)
+          </span>
+          <span class="legend-item">
+            <span class="swatch" style="background:#3b82f6"></span>
+            IDLE Cooldown
+          </span>
+        </div>
+      </div>
+
+      <!-- Hover Readout Banner -->
+      <div id="chart-hover-readout" class="readout-bar mono">
+        <span>Move cursor over chart to inspect step telemetry</span>
+        <span class="muted">H<sub>ambient</sub> = 40&deg;C | H<sub>max</sub> = 100&deg;C</span>
+      </div>
+
+      <div id="charts-container" class="charts-wrap"></div>
+    </section>
+
+    <!-- Side-by-Side Comparison Table -->
+    <section id="compare-section" class="card compare-section hidden">
+      <div class="section-head">
+        <h2 class="section-title">Solver Benchmark Comparison</h2>
+        <span class="section-sub">Click any row to inspect its schedule in the Gantt &amp; Heat charts</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table mono">
+          <thead>
+            <tr>
+              <th>Solver</th>
+              <th>Executed Mode</th>
+              <th>Time Complexity</th>
+              <th>Space Complexity</th>
+              <th class="text-right">Total Score</th>
+              <th class="text-right">Execution Time (ms)</th>
+              <th class="text-right">Peak Memory (MB)</th>
+              <th class="text-right">% of Optimal Score</th>
+            </tr>
+          </thead>
+          <tbody id="compare-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Interactive Job Queue Editor -->
+    <section class="card editor-section">
+      <div class="editor-head">
+        <div>
+          <h2 class="section-title">Interactive Job Queue Editor</h2>
+          <p class="section-sub">Add, edit, or delete jobs live to test thermal edge cases.</p>
+        </div>
+        <form id="add-job-form" class="add-job-form mono">
+          <input id="new-job-name" type="text" placeholder="Job label (optional)" class="inp-name" />
+          <input id="new-job-dur" type="number" min="1" max="50" value="2" title="Duration (d >= 1)" class="inp-sm" />
+          <input id="new-job-val" type="number" min="1" max="5000" value="140" title="Value (v > 0)" class="inp-md" />
+          <input id="new-job-dh" type="number" min="-25" max="40" value="20" title="Thermal Delta [-25, +40]" class="inp-sm" />
+          <button type="submit" class="btn btn-emerald">+ Add Job</button>
+        </form>
+      </div>
+
+      <div class="jobs-scroll">
+        <table class="data-table mono">
+          <thead class="sticky-head">
+            <tr>
+              <th>ID</th>
+              <th>Workload Name</th>
+              <th class="text-right">Duration (d)</th>
+              <th class="text-right">Value (v)</th>
+              <th class="text-right">Thermal (&Delta;h)</th>
+              <th class="text-right">Class</th>
+              <th class="text-right">Action</th>
+            </tr>
+          </thead>
+          <tbody id="jobs-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='charts.js') }}"></script>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
